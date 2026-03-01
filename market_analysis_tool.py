@@ -9,6 +9,7 @@ Highlights:
 - Regime detection + confidence adjustment
 - Strategy backtest with transaction costs and risk-adjusted metrics
 - Stress tests and Monte Carlo distribution forecasting
+- Stochastic modeling (GBM, OU mean-reversion, jump diffusion)
 - JSON report output suitable for automation pipelines
 """
 
@@ -19,7 +20,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Iterable, List
+from typing import Dict, List
 
 import numpy as np
 import pandas as pd
@@ -480,6 +481,115 @@ class AdvancedMarketAnalyzer:
             "prob_profit": float(np.mean(sim_final > s0)),
         }
 
+
+    def stochastic_modeling(self, paths: int = 5000, days: int = 60) -> Dict[str, Dict[str, float]]:
+        """Estimate and simulate multiple stochastic processes on price dynamics.
+
+        Models:
+        - GBM on log-returns
+        - Ornstein-Uhlenbeck (OU) on log-prices
+        - Merton-style jump diffusion (simple jump calibration)
+        """
+        if self.df is None:
+            raise RuntimeError("No dataframe available.")
+
+        close = self.df["Close"].astype(float)
+        log_p = np.log(close.values)
+        log_r = np.diff(log_p)
+        s0 = float(close.iloc[-1])
+
+        if len(log_r) < 120:
+            raise ValueError("Not enough data for stochastic model calibration.")
+
+        dt = 1.0 / 252.0
+
+        # ----- GBM calibration -----
+        mu_hat = float(np.mean(log_r) / dt)
+        sigma_hat = float(np.std(log_r, ddof=1) / np.sqrt(dt))
+
+        # ----- OU calibration on log-price (AR(1)-mapping) -----
+        x = log_p[:-1]
+        y = log_p[1:]
+        x_mean = float(np.mean(x))
+        y_mean = float(np.mean(y))
+        denom = float(np.sum((x - x_mean) ** 2))
+        beta = float(np.sum((x - x_mean) * (y - y_mean)) / denom) if denom else 0.999
+        alpha = float(y_mean - beta * x_mean)
+
+        beta_c = float(np.clip(beta, 1e-6, 0.999999))
+        kappa = float(-np.log(beta_c) / dt)
+        theta = float(alpha / (1.0 - beta_c))
+
+        ou_resid = y - (alpha + beta * x)
+        sigma_ou = float(np.std(ou_resid, ddof=1) * np.sqrt(2.0 * kappa / max(1e-9, 1.0 - beta_c ** 2)))
+
+        # ----- Jump diffusion calibration -----
+        r_mean = float(np.mean(log_r))
+        r_std = float(np.std(log_r, ddof=1))
+        jump_thr = r_mean + 2.5 * r_std
+        jump_mask = np.abs(log_r - r_mean) > (2.5 * r_std)
+        jumps = log_r[jump_mask]
+        lambda_ann = float((np.mean(jump_mask) / dt))
+        jump_mu = float(np.mean(jumps)) if len(jumps) else 0.0
+        jump_sigma = float(np.std(jumps, ddof=1)) if len(jumps) > 1 else max(r_std, 1e-8)
+
+        # diffusion-only volatility part (remove jump outliers)
+        diff_r = log_r[~jump_mask] if np.any(~jump_mask) else log_r
+        sigma_diff = float(np.std(diff_r, ddof=1) / np.sqrt(dt))
+
+        rng = np.random.default_rng(42)
+
+        def _summarize(final_prices: np.ndarray) -> Dict[str, float]:
+            return {
+                "expected": float(np.mean(final_prices)),
+                "std": float(np.std(final_prices)),
+                "p05": float(np.percentile(final_prices, 5)),
+                "p50": float(np.percentile(final_prices, 50)),
+                "p95": float(np.percentile(final_prices, 95)),
+                "prob_profit": float(np.mean(final_prices > s0)),
+            }
+
+        # ----- Simulate GBM -----
+        gbm_z = rng.normal(size=(paths, days))
+        gbm_inc = (mu_hat - 0.5 * sigma_hat**2) * dt + sigma_hat * np.sqrt(dt) * gbm_z
+        gbm_final = s0 * np.exp(np.sum(gbm_inc, axis=1))
+
+        # ----- Simulate OU in log-space -----
+        x_t = np.full(paths, log_p[-1], dtype=float)
+        ou_noise_scale = sigma_ou * np.sqrt(dt)
+        for _ in range(days):
+            z = rng.normal(size=paths)
+            x_t = x_t + kappa * (theta - x_t) * dt + ou_noise_scale * z
+        ou_final = np.exp(x_t)
+
+        # ----- Simulate Jump Diffusion -----
+        jd_log = np.full(paths, np.log(s0), dtype=float)
+        p_jump = min(0.95, lambda_ann * dt)
+        for _ in range(days):
+            z = rng.normal(size=paths)
+            diffusion = (mu_hat - 0.5 * sigma_diff**2) * dt + sigma_diff * np.sqrt(dt) * z
+            jump_happens = rng.random(paths) < p_jump
+            jump_size = rng.normal(jump_mu, jump_sigma, size=paths) * jump_happens
+            jd_log = jd_log + diffusion + jump_size
+        jd_final = np.exp(jd_log)
+
+        return {
+            "calibration": {
+                "gbm_mu_ann": mu_hat,
+                "gbm_sigma_ann": sigma_hat,
+                "ou_kappa": kappa,
+                "ou_theta_log_price": theta,
+                "ou_sigma": sigma_ou,
+                "jump_lambda_ann": lambda_ann,
+                "jump_mu": jump_mu,
+                "jump_sigma": jump_sigma,
+                "jump_threshold": jump_thr,
+            },
+            "gbm": _summarize(gbm_final),
+            "ornstein_uhlenbeck": _summarize(ou_final),
+            "jump_diffusion": _summarize(jd_final),
+        }
+
     def stress_test(self, days: int = 20) -> Dict[str, float]:
         if self.df is None:
             raise RuntimeError("No dataframe available.")
@@ -610,6 +720,8 @@ def build_report(
     mc_paths: int,
     mc_days: int,
     stress_days: int,
+    stochastic_paths: int,
+    stochastic_days: int,
 ) -> Dict:
     analyzer = AdvancedMarketAnalyzer(ticker=ticker, period=period, interval=interval)
     analyzer.load_data(csv_path=input_csv)
@@ -644,6 +756,7 @@ def build_report(
     risk = analyzer.risk_analytics()
     mc = analyzer.monte_carlo(paths=mc_paths, days=mc_days, block=5)
     stress = analyzer.stress_test(days=stress_days)
+    stochastic = analyzer.stochastic_modeling(paths=stochastic_paths, days=stochastic_days)
 
     latest_close = float(analyzer.df["Close"].iloc[-1]) if analyzer.df is not None else None
 
@@ -669,6 +782,10 @@ def build_report(
             "horizon_days": stress_days,
             **stress,
         },
+        "stochastic_modeling": {
+            "horizon_days": stochastic_days,
+            **stochastic,
+        },
         "feature_importance_top_5d": feature_importance_5d,
         "latest_close": latest_close,
     }
@@ -689,6 +806,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--mc-paths", type=int, default=10000, help="Monte Carlo path count")
     p.add_argument("--mc-days", type=int, default=60, help="Monte Carlo horizon in trading days")
     p.add_argument("--stress-days", type=int, default=20, help="Stress test horizon in trading days")
+    p.add_argument("--stochastic-paths", type=int, default=5000, help="Simulation paths for stochastic models")
+    p.add_argument("--stochastic-days", type=int, default=60, help="Horizon (days) for stochastic model simulations")
     return p.parse_args()
 
 
@@ -703,6 +822,8 @@ def main() -> None:
         mc_paths=args.mc_paths,
         mc_days=args.mc_days,
         stress_days=args.stress_days,
+        stochastic_paths=args.stochastic_paths,
+        stochastic_days=args.stochastic_days,
     )
     print(json.dumps(report, indent=2))
 

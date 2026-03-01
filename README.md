@@ -28,6 +28,10 @@ This project provides a quant-style, research-grade command line system for mark
 - **Forward distribution modeling**:
   - Block-bootstrap Monte Carlo (more robust than IID normal assumptions)
   - Stress tests (flash crash, selloff, risk-on, whipsaw)
+- **Stochastic process modeling**:
+  - Geometric Brownian Motion (GBM)
+  - Ornstein-Uhlenbeck (mean-reverting log-price dynamics)
+  - Jump diffusion (Merton-style jumps)
 - **Top feature importance** report for explainability.
 
 ## Installation
@@ -43,7 +47,7 @@ pip install -r requirements.txt
 ### Online mode (Yahoo Finance)
 
 ```bash
-python market_analysis_tool.py AAPL --period 10y --interval 1d --mc-paths 10000 --mc-days 60 --stress-days 20 --output aapl_report.json
+python market_analysis_tool.py AAPL --period 10y --interval 1d --mc-paths 10000 --mc-days 60 --stress-days 20 --stochastic-paths 5000 --stochastic-days 60 --output aapl_report.json
 ```
 
 ### Offline mode (local CSV)
@@ -70,6 +74,7 @@ CSV must include datetime index and columns:
 - `monte_carlo`
 - `stress_test`
 - `feature_importance_top_5d`
+- `stochastic_modeling`
 
 ## Disclaimer
 
