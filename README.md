@@ -18,6 +18,13 @@ Run it with:
 streamlit run ui_dashboard.py
 ```
 
+### Interface highlights
+
+- Preset modes (**Fast Exploratory / Balanced / Deep Research**)
+- Multi-tab workspace (Forecast, Backtest, Risk, Simulations, Features, Report/History)
+- Session run history for quick comparison
+- One-click JSON export for downstream automation
+
 ### 2) CLI Interface
 For automation and scripting.
 
