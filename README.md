@@ -23,13 +23,15 @@ streamlit run ui_dashboard.py
 - Preset modes (**Fast Exploratory / Balanced / Deep Research**)
 - Multi-tab workspace (Forecast, Backtest, Risk, Simulations, Features, Report/History)
 - Session run history for quick comparison
+- Benchmark-relative analytics (alpha/beta/tracking error/information ratio)
+- Watchlist ranking engine for multi-asset triage
 - One-click JSON export for downstream automation
 
 ### 2) CLI Interface
 For automation and scripting.
 
 ```bash
-python market_analysis_tool.py AAPL --period 10y --interval 1d --mc-paths 10000 --mc-days 60 --stress-days 20 --stochastic-paths 5000 --stochastic-days 60 --output aapl_report.json
+python market_analysis_tool.py AAPL --period 10y --interval 1d --mc-paths 10000 --mc-days 60 --stress-days 20 --stochastic-paths 5000 --stochastic-days 60 --benchmark SPY --watchlist AAPL,MSFT,NVDA,AMZN,GOOGL --output aapl_report.json
 ```
 
 Offline CSV mode:
@@ -100,6 +102,9 @@ CSV must include datetime index and columns:
 - `stress_test`
 - `feature_importance_top_5d`
 - `stochastic_modeling`
+- `benchmark`
+- `watchlist_ranking`
+- `investment_score`
 
 ## Disclaimer
 

@@ -711,6 +711,105 @@ def signal_from_forecast(f: HorizonForecast, regime_name: str) -> str:
     return "HOLD"
 
 
+
+def benchmark_analytics(main_df: pd.DataFrame, benchmark_df: pd.DataFrame) -> Dict[str, float]:
+    """Compute relative-performance statistics versus benchmark returns."""
+    m = main_df["Close"].pct_change().dropna()
+    b = benchmark_df["Close"].pct_change().dropna()
+    joined = pd.concat([m.rename("asset"), b.rename("benchmark")], axis=1).dropna()
+    if len(joined) < 60:
+        raise ValueError("Not enough overlap with benchmark for relative analytics.")
+
+    cov = float(np.cov(joined["asset"], joined["benchmark"])[0, 1])
+    var_b = float(np.var(joined["benchmark"]))
+    beta = cov / var_b if var_b else 0.0
+    alpha_daily = float(joined["asset"].mean() - beta * joined["benchmark"].mean())
+
+    tracking_error = float((joined["asset"] - joined["benchmark"]).std() * np.sqrt(252))
+    information_ratio = float(((joined["asset"] - joined["benchmark"]).mean() / (joined["asset"] - joined["benchmark"]).std()) * np.sqrt(252)) if (joined["asset"] - joined["benchmark"]).std() else 0.0
+
+    return {
+        "beta": float(beta),
+        "alpha_annual": float(alpha_daily * 252),
+        "tracking_error": tracking_error,
+        "information_ratio": information_ratio,
+        "correlation": float(joined["asset"].corr(joined["benchmark"])),
+        "asset_annual_return": float((1 + joined["asset"].mean()) ** 252 - 1),
+        "benchmark_annual_return": float((1 + joined["benchmark"].mean()) ** 252 - 1),
+    }
+
+
+def compute_investment_score(report: Dict) -> Dict[str, float | str]:
+    """Create an interpretable 0-100 score from signal, confidence, risk and backtest quality."""
+    f5 = report["forecast"]["h5"]
+    bt5 = report["backtest"]["h5"]
+    risk = report["risk"]
+
+    signal_map = {"STRONG_BUY": 1.0, "BUY": 0.75, "HOLD": 0.5, "SELL": 0.25, "STRONG_SELL": 0.0}
+    signal_component = signal_map.get(f5["signal"], 0.5)
+    conf_component = float(np.clip(f5["confidence"], 0, 1))
+    sharpe_component = float(np.clip((bt5["sharpe"] + 1.0) / 3.0, 0, 1))
+    drawdown_component = float(np.clip(1 - min(1, abs(risk["max_drawdown"]) / 0.5), 0, 1))
+    mc_component = float(np.clip(report["monte_carlo"].get("prob_profit", 0.5), 0, 1))
+
+    score = 100 * (0.30 * signal_component + 0.20 * conf_component + 0.20 * sharpe_component + 0.15 * drawdown_component + 0.15 * mc_component)
+
+    if score >= 80:
+        grade = "A"
+    elif score >= 65:
+        grade = "B"
+    elif score >= 50:
+        grade = "C"
+    elif score >= 35:
+        grade = "D"
+    else:
+        grade = "F"
+
+    return {"score": float(score), "grade": grade}
+
+
+def rank_watchlist(tickers: List[str], period: str = "2y", interval: str = "1d") -> List[Dict[str, float | str]]:
+    """Lightweight watchlist ranking by risk-adjusted momentum and drawdown resilience."""
+    ranked: List[Dict[str, float | str]] = []
+    for t in tickers:
+        t = t.strip().upper()
+        if not t:
+            continue
+        try:
+            df = yf.download(t, period=period, interval=interval, auto_adjust=True, progress=False)
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = df.columns.get_level_values(0)
+            if df.empty or "Close" not in df.columns:
+                continue
+
+            r = df["Close"].pct_change().dropna()
+            if len(r) < 120:
+                continue
+            ann_ret = float((1 + r.mean()) ** 252 - 1)
+            ann_vol = float(r.std() * np.sqrt(252))
+            sharpe = float((r.mean() / r.std()) * np.sqrt(252)) if r.std() else 0.0
+
+            cum = (1 + r).cumprod()
+            dd = float((cum / cum.cummax() - 1).min())
+            momentum_63 = float(df["Close"].pct_change(63).iloc[-1])
+
+            score = 100 * (0.45 * np.clip((sharpe + 1) / 3, 0, 1) + 0.35 * np.clip(momentum_63 + 0.5, 0, 1) + 0.20 * np.clip(1 - min(1, abs(dd) / 0.6), 0, 1))
+
+            ranked.append({
+                "ticker": t,
+                "score": float(score),
+                "annual_return": ann_ret,
+                "annual_volatility": ann_vol,
+                "sharpe": sharpe,
+                "max_drawdown": dd,
+                "momentum_63d": momentum_63,
+            })
+        except Exception:
+            continue
+
+    ranked.sort(key=lambda x: float(x["score"]), reverse=True)
+    return ranked
+
 def build_report(
     ticker: str,
     period: str,
@@ -722,6 +821,8 @@ def build_report(
     stress_days: int,
     stochastic_paths: int,
     stochastic_days: int,
+    benchmark_ticker: str = "SPY",
+    watchlist: str | None = None,
 ) -> Dict:
     analyzer = AdvancedMarketAnalyzer(ticker=ticker, period=period, interval=interval)
     analyzer.load_data(csv_path=input_csv)
@@ -758,6 +859,23 @@ def build_report(
     stress = analyzer.stress_test(days=stress_days)
     stochastic = analyzer.stochastic_modeling(paths=stochastic_paths, days=stochastic_days)
 
+    benchmark = {"ticker": benchmark_ticker, "status": "unavailable"}
+    if not input_csv:
+        try:
+            bdf = yf.download(benchmark_ticker, period=period, interval=interval, auto_adjust=True, progress=False)
+            if isinstance(bdf.columns, pd.MultiIndex):
+                bdf.columns = bdf.columns.get_level_values(0)
+            if not bdf.empty and analyzer.df is not None:
+                benchmark = {"ticker": benchmark_ticker, "status": "ok", **benchmark_analytics(analyzer.df, bdf)}
+        except Exception as exc:
+            benchmark = {"ticker": benchmark_ticker, "status": f"error: {exc}"}
+
+    watchlist_ranked = []
+    if watchlist:
+        candidates = [x.strip() for x in watchlist.split(",") if x.strip()]
+        if candidates:
+            watchlist_ranked = rank_watchlist(candidates, period="2y", interval="1d")
+
     latest_close = float(analyzer.df["Close"].iloc[-1]) if analyzer.df is not None else None
 
     report = {
@@ -787,8 +905,12 @@ def build_report(
             **stochastic,
         },
         "feature_importance_top_5d": feature_importance_5d,
+        "benchmark": benchmark,
+        "watchlist_ranking": watchlist_ranked,
         "latest_close": latest_close,
     }
+
+    report["investment_score"] = compute_investment_score(report)
 
     if out:
         out.write_text(json.dumps(report, indent=2))
@@ -808,6 +930,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--stress-days", type=int, default=20, help="Stress test horizon in trading days")
     p.add_argument("--stochastic-paths", type=int, default=5000, help="Simulation paths for stochastic models")
     p.add_argument("--stochastic-days", type=int, default=60, help="Horizon (days) for stochastic model simulations")
+    p.add_argument("--benchmark", default="SPY", help="Benchmark ticker for relative analytics (default: SPY)")
+    p.add_argument("--watchlist", help="Comma-separated tickers to rank, e.g. AAPL,MSFT,NVDA")
     return p.parse_args()
 
 
@@ -824,6 +948,8 @@ def main() -> None:
         stress_days=args.stress_days,
         stochastic_paths=args.stochastic_paths,
         stochastic_days=args.stochastic_days,
+        benchmark_ticker=args.benchmark,
+        watchlist=args.watchlist,
     )
     print(json.dumps(report, indent=2))
 

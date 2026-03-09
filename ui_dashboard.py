@@ -78,7 +78,8 @@ def default_presets() -> Dict[str, Dict[str, Any]]:
 
 def render_summary_cards(report: Dict[str, Any]) -> None:
     f5 = report["forecast"].get("h5", {})
-    cols = st.columns(4)
+    cols = st.columns(5)
+    inv = report.get("investment_score", {"score": 0, "grade": "N/A"})
     cards = [
         ("Ticker", report["ticker"], "Asset analyzed"),
         ("Regime", report["regime"]["name"], "Detected market state"),
@@ -87,6 +88,11 @@ def render_summary_cards(report: Dict[str, Any]) -> None:
             "5D Signal",
             f5.get("signal", "N/A"),
             f"Return: {f5.get('expected_return', 0):.2%} | Conf: {f5.get('confidence', 0):.2%}",
+        ),
+        (
+            "Investment Grade",
+            f"{inv.get('grade', 'N/A')} ({inv.get('score', 0):.1f})",
+            "Composite opportunity score (0-100)",
         ),
     ]
     for col, (title, value, subtitle) in zip(cols, cards):
@@ -141,6 +147,8 @@ def run_analysis(config: Dict[str, Any], uploaded_file) -> Dict[str, Any]:
             stress_days=config["stress_days"],
             stochastic_paths=config["stochastic_paths"],
             stochastic_days=config["stochastic_days"],
+            benchmark_ticker=config.get("benchmark_ticker", "SPY"),
+            watchlist=config.get("watchlist"),
         )
         return report
     finally:
@@ -176,6 +184,8 @@ def main() -> None:
 
         st.markdown("### Data Input")
         uploaded = st.file_uploader("Optional OHLCV CSV", type=["csv"], help="If provided, runs fully offline using this dataset.")
+        benchmark = st.text_input("Benchmark ticker", value="SPY").strip().upper()
+        watchlist = st.text_area("Watchlist (comma-separated)", value="AAPL,MSFT,NVDA,AMZN,GOOGL,META")
         run = st.button("🚀 Run Full Analysis", use_container_width=True, type="primary")
 
         st.markdown("---")
@@ -198,6 +208,8 @@ def main() -> None:
             "stress_days": stress_days,
             "stochastic_paths": stochastic_paths,
             "stochastic_days": stochastic_days,
+            "benchmark_ticker": benchmark or "SPY",
+            "watchlist": watchlist,
         }
 
         with st.spinner("Running analysis engine..."):
@@ -225,6 +237,7 @@ def main() -> None:
             "⚠️ Risk",
             "🎲 Simulations",
             "🧬 Features",
+            "📊 Relative & Watchlist",
             "🗂️ Report & History",
         ])
 
@@ -280,6 +293,21 @@ def main() -> None:
             st.bar_chart(feat)
 
         with tabs[5]:
+            c1, c2 = st.columns(2)
+            with c1:
+                st.subheader("Benchmark Analytics")
+                st.json(report.get("benchmark", {}))
+            with c2:
+                st.subheader("Watchlist Ranking")
+                rank = report.get("watchlist_ranking", [])
+                if rank:
+                    rdf = pd.DataFrame(rank)
+                    st.dataframe(rdf, use_container_width=True)
+                    st.bar_chart(rdf.set_index("ticker")["score"])
+                else:
+                    st.info("No watchlist ranking available (likely network/data limitation).")
+
+        with tabs[6]:
             st.subheader("Report Export")
             raw = json.dumps(report, indent=2)
             st.download_button(
